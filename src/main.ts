@@ -13,9 +13,10 @@ interface CheckpointData {
 	undo: { path: string; before: string; after: string } | null;
 }
 
-const freeKey = (path: string, view: string) => JSON.stringify([path, view]);
-const namedKey = (cp: Checkpoint) => JSON.stringify([cp.path, cp.viewName, cp.label]);
-const isBase = (f: unknown): f is TFile => f instanceof TFile && f.extension === 'base';
+const normalizeVaultPath = (path: string): string => path.replace(/\\/g, '/').replace(/^\/+/, '');
+const freeKey = (path: string, view: string) => JSON.stringify([normalizeVaultPath(path), view]);
+const namedKey = (cp: Checkpoint) => JSON.stringify([normalizeVaultPath(cp.path), cp.viewName, cp.label]);
+const isBase = (f: unknown): f is TFile => f instanceof TFile && f.extension.toLowerCase() === 'base';
 const CONFLICT = 'The file changed after the preview. Restore refused. Open a new preview.';
 const UNDO_CONFLICT = 'The file changed after the restore, so the undo was refused.';
 
@@ -23,11 +24,14 @@ export default class BasesViewCheckpointsPlugin extends Plugin {
 	settings: CheckpointsSettings = normalizeSettings(null);
 	data: CheckpointData = { free: {}, named: {}, undo: null };
 	pro: SponsorsManager | null = null;
+	private unloaded = false;
 
 	async onload(): Promise<void> {
+		this.unloaded = false;
 		// First: "What's new" reads its state before the settings load (packages/hello). It does not wait.
 		setupHello(this, WHATS_NEW);
 		await this.loadSettings();
+		if (this.unloaded) return;
 		const pro = createGitHubSponsors(this.app, this.manifest.id, SPONSORS, this);
 		pro.init();
 		this.pro = pro;
@@ -55,26 +59,35 @@ export default class BasesViewCheckpointsPlugin extends Plugin {
 			if (isBase(file)) this.run(() => this.rekey(oldPath, file.path));
 		}));
 		this.app.workspace.onLayoutReady(() => {
+			if (this.unloaded) return;
 			this.run(() => pro.refresh());
-			this.registerInterval(window.setInterval(() => this.run(() => pro.refresh()), 6 * 60 * 60 * 1000));
+			this.registerInterval(window.setInterval(() => {
+				if (!this.unloaded) this.run(() => pro.refresh());
+			}, 6 * 60 * 60 * 1000));
 		});
 	}
 
 	onunload(): void {
+		this.unloaded = true;
 		bindPro(null);
 		this.pro = null;
 	}
 
 	private run(action: () => Promise<unknown>): void {
-		void action().catch((error: unknown) => new Notice(`Bases view checkpoints: ${error instanceof Error ? error.message : String(error)}`));
+		void action().catch((error: unknown) => {
+			if (!this.unloaded) new Notice(`Bases view checkpoints: ${error instanceof Error ? error.message : String(error)}`);
+		});
 	}
 
 	async loadSettings(): Promise<void> {
 		const saved = ((await this.loadData()) ?? {}) as Partial<CheckpointsSettings> & Partial<CheckpointData>;
 		this.settings = normalizeSettings(saved);
+		const undo = saved.undo && typeof saved.undo.path === 'string' && saved.undo.path.trim().length > 0 && typeof saved.undo.before === 'string' && typeof saved.undo.after === 'string'
+			? { path: normalizeVaultPath(saved.undo.path), before: saved.undo.before, after: saved.undo.after }
+			: null;
 		this.data = {
 			free: validMap(saved.free, false), named: validMap(saved.named, true),
-			undo: saved.undo && typeof saved.undo.path === 'string' && typeof saved.undo.before === 'string' && typeof saved.undo.after === 'string' ? saved.undo : null,
+			undo,
 		};
 	}
 
@@ -89,17 +102,26 @@ export default class BasesViewCheckpointsPlugin extends Plugin {
 	}
 
 	private async rekey(oldPath: string, newPath: string): Promise<void> {
-		for (const [key, cp] of Object.entries(this.data.free)) if (cp.path === oldPath) {
+		const from = normalizeVaultPath(oldPath);
+		const to = normalizeVaultPath(newPath);
+		if (from === to) return;
+		let changed = false;
+		for (const [key, cp] of Object.entries(this.data.free)) if (normalizeVaultPath(cp.path) === from) {
 			delete this.data.free[key];
-			this.data.free[freeKey(newPath, cp.viewName)] = { ...cp, path: newPath };
+			this.data.free[freeKey(to, cp.viewName)] = { ...cp, path: to };
+			changed = true;
 		}
-		for (const [key, cp] of Object.entries(this.data.named)) if (cp.path === oldPath) {
+		for (const [key, cp] of Object.entries(this.data.named)) if (normalizeVaultPath(cp.path) === from) {
 			delete this.data.named[key];
-			const next = { ...cp, path: newPath };
+			const next = { ...cp, path: to };
 			this.data.named[namedKey(next)] = next;
+			changed = true;
 		}
-		if (this.data.undo?.path === oldPath) this.data.undo.path = newPath;
-		await this.saveSettings();
+		if (this.data.undo && normalizeVaultPath(this.data.undo.path) === from) {
+			this.data.undo.path = to;
+			changed = true;
+		}
+		if (changed) await this.saveSettings();
 	}
 
 	private pickSave(named: boolean): void {
@@ -117,17 +139,19 @@ export default class BasesViewCheckpointsPlugin extends Plugin {
 	private pickCheckpoint(cb: (cp: Checkpoint) => void): void {
 		const checkpoints = [...Object.values(this.data.free), ...(isPro() ? Object.values(this.data.named) : [])];
 		if (!checkpoints.length) { new Notice('No checkpoint saved yet.'); return; }
-		new ChoiceModal(this.app, checkpoints, (cp) => `${cp.label ?? 'Free checkpoint'} — ${cp.viewName} — ${cp.path}`, cb, 'Select a checkpoint').open();
+		new ChoiceModal(this.app, checkpoints, (cp) => `${cp.label ?? 'Free checkpoint'} · ${cp.viewName} · ${cp.path}`, cb, 'Select a checkpoint').open();
 	}
 
 	async save(file: TFile, viewName: string, label = ''): Promise<void> {
-		if (label && !this.needPro()) return;
-		const result = saveCheckpoint(await this.app.vault.read(file), file.path, viewName);
+		const trimmedLabel = label.trim();
+		if (trimmedLabel && !this.needPro()) return;
+		const path = normalizeVaultPath(file.path);
+		const result = saveCheckpoint(await this.app.vault.read(file), path, viewName);
 		if (!result.ok) throw new Error(result.reason);
-		if (label) {
-			const cp = { ...result.checkpoint, label };
+		if (trimmedLabel) {
+			const cp = { ...result.checkpoint, label: trimmedLabel };
 			this.data.named[namedKey(cp)] = cp;
-		} else this.data.free[freeKey(file.path, viewName)] = result.checkpoint;
+		} else this.data.free[freeKey(path, viewName)] = result.checkpoint;
 		this.settings.empty = false;
 		await this.saveSettings();
 		new Notice(`Saved checkpoint for view "${viewName}".`);
@@ -262,17 +286,24 @@ class RestorePreviewModal extends ChangesModal {
 }
 
 function validMap(value: unknown, named: boolean): Record<string, Checkpoint> {
-	if (!value || typeof value !== 'object') return {};
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
 	const out: Record<string, Checkpoint> = {};
 	for (const item of Object.values(value)) {
-		if (!item || typeof item !== 'object') continue;
+		if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
 		const cp = item as Checkpoint;
-		if (typeof cp.path !== 'string' || typeof cp.viewName !== 'string' || !cp.view || typeof cp.view !== 'object' || !cp.shared || typeof cp.shared !== 'object') continue;
+		if (
+			typeof cp.path !== 'string' || !cp.path.trim() ||
+			typeof cp.viewName !== 'string' || !cp.viewName ||
+			!cp.view || typeof cp.view !== 'object' || Array.isArray(cp.view) ||
+			!cp.shared || typeof cp.shared !== 'object' || Array.isArray(cp.shared)
+		) continue;
+		const normalizedPath = normalizeVaultPath(cp.path);
 		if (named) {
 			// A named checkpoint without a label would pass as a free one and skip the Pro check.
-			if (typeof cp.label !== 'string' || !cp.label) continue;
-			out[namedKey(cp)] = cp;
-		} else out[freeKey(cp.path, cp.viewName)] = { ...cp, label: undefined };
+			if (typeof cp.label !== 'string' || !cp.label.trim()) continue;
+			const next = { ...cp, path: normalizedPath, label: cp.label.trim() };
+			out[namedKey(next)] = next;
+		} else out[freeKey(normalizedPath, cp.viewName)] = { ...cp, path: normalizedPath, label: undefined };
 	}
 	return out;
 }
